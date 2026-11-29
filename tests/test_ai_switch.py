@@ -23,13 +23,13 @@ OLD_RULES = "# Continuidade entre agentes (Claude Code e Codex)\n\nversão antig
 
 
 class Sandbox:
-    """HOME falso com Claude e Codex falsos no PATH."""
+    """HOME falso com Claude e Codex (e, se pedido, o agy do Antigravity) falsos no PATH."""
 
-    def __init__(self):
+    def __init__(self, agents=("claude", "codex")):
         self.home = tempfile.mkdtemp(prefix="ai-switch-test-")
         self.bin = os.path.join(self.home, "fakebin")
         os.makedirs(self.bin)
-        for agent in ("claude", "codex"):
+        for agent in agents:
             path = os.path.join(self.bin, agent)
             with open(path, "w") as f:
                 f.write('#!/bin/sh\n'
@@ -172,6 +172,42 @@ class InstallerTest(unittest.TestCase):
         self.assertNotIn("HANDOFF", self.sb.read(".config/git/ignore"))
 
 
+class InstallerAgyTest(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox(agents=("claude", "codex", "agy"))
+        self.sb.write(".claude/CLAUDE.md", "# Minhas regras\n\nuse /revisar no fim\n")
+        self.sb.write(".claude/skills/revisar/SKILL.md", "---\nname: revisar\n---\n")
+        self.sb.write(".gemini/GEMINI.md", "regras minhas do Antigravity\n")
+        self.plugin = self.sb.path(".gemini/config/plugins/ai-switch")
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def run_installer(self, action):
+        r = self.sb.run(PY, os.path.join(REPO, "installer.py"), action)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_plugin_instala_sem_duplicar_e_sai_limpo(self):
+        self.run_installer("install")
+        hooks = json.loads(self.sb.read(".gemini/config/plugins/ai-switch/hooks.json"))
+        self.assertEqual(sorted(hooks["ai-switch"]), ["PreInvocation", "SessionStart", "Stop"])
+        self.assertIn("--agent antigravity", hooks["ai-switch"]["PreInvocation"][0]["command"])
+        self.assertEqual(os.path.realpath(os.path.join(self.plugin, "rules", "AGENTS.md")), self.sb.path(".claude/CLAUDE.md"))
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin, "skills", "revisar", "SKILL.md")))
+        self.assertNotIn("Antigravity: plugin", self.run_installer("install"), "a 2ª instalação não pode mudar nada")
+        self.run_installer("uninstall")
+        self.assertFalse(os.path.exists(self.plugin))
+        self.assertIn("use /revisar", self.sb.read(".claude/CLAUDE.md"))
+        self.assertTrue(os.path.isfile(self.sb.path(".claude/skills/revisar/SKILL.md")))
+        self.assertEqual(self.sb.read(".gemini/GEMINI.md"), "regras minhas do Antigravity\n")
+
+    def test_nao_mexe_em_plugin_alheio(self):
+        self.sb.write(".gemini/config/plugins/ai-switch/plugin.json", '{"name": "outro"}')
+        self.assertIn("não é do ai-switch", self.run_installer("install"))
+        self.assertFalse(os.path.exists(os.path.join(self.plugin, "hooks.json")))
+
+
 class HandoffTest(unittest.TestCase):
     def setUp(self):
         self.sb = Sandbox()
@@ -226,6 +262,41 @@ class HandoffTest(unittest.TestCase):
         self.assertNotIn("[Troca de agente]", claude)
 
 
+    def test_antigravity_inicio_pedido_e_resposta(self):
+        root = self.sb.repo()
+        with open(os.path.join(root, "CLAUDE.md"), "w", encoding="utf-8") as f:
+            f.write("# Regras do projeto\nsempre testar\n")
+        slug = re.sub(r"[^A-Za-z0-9]", "-", root)
+        self.sb.write(f".claude/projects/{slug}/memory/MEMORY.md", "- [Regra](regra.md) - algo\n")
+        out = json.loads(self.hook("session-start", "antigravity", {"workspacePaths": [root], "conversationId": "c1"}, root))
+        ctx = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        for part in ("[Handoff]", "[Memória do projeto]", "[Instruções do projeto]", "sempre testar"):
+            self.assertIn(part, ctx)
+        base = {"cwd": root, "conversationId": "c1", "hookEventName": "PreInvocation"}
+        self.assertEqual(json.loads(self.hook("prompt", "antigravity", dict(base, invocationNum=0, lastUserInput="arrume o bug"), root)), {})
+        self.hook("prompt", "antigravity", dict(base, invocationNum=3, lastUserInput="arrume o bug"), root)
+        transcript = os.path.join(self.sb.home, "transcript_full.jsonl")
+        with open(transcript, "w", encoding="utf-8") as f:
+            for e in ({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "arrume o bug"},
+                      {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "bug arrumado"},
+                      {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": ""}):
+                f.write(json.dumps(e) + "\n")
+        self.assertEqual(json.loads(self.hook("stop", "antigravity", dict(base, transcriptPath=transcript), root)), {})
+        with open(os.path.join(root, ".handoff-auto.md"), encoding="utf-8") as f:
+            auto = f.read()
+        self.assertEqual(auto.count("arrume o bug"), 1, "o PreInvocation dos passos seguintes não é pedido novo")
+        self.assertIn("bug arrumado", auto)
+        self.assertIn("no antigravity", auto)
+
+    def test_antigravity_com_agents_md_nao_recebe_claude_md(self):
+        root = self.sb.repo()
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            with open(os.path.join(root, name), "w", encoding="utf-8") as f:
+                f.write("x\n")
+        out = json.loads(self.hook("session-start", "antigravity", {"cwd": root}, root))
+        self.assertNotIn("[Instruções do projeto]", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+
 class AiTest(unittest.TestCase):
     def setUp(self):
         self.sb = Sandbox()
@@ -275,6 +346,44 @@ class AiTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
         r = self.sb.run(PY, self.ai, "doctor", cwd=self.cwd)
         self.assertIn("funcionando", r.stdout)
+
+
+class AiTresAgentesTest(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox(agents=("claude", "codex", "agy"))
+        self.sb.write(".config/git/ignore", "/HANDOFF.md\n/.handoff-auto.md\n")
+        self.root = self.sb.repo()
+        self.ai = os.path.join(REPO, "ai.py")
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def runs(self, argv, keys):
+        out, code = drive(self.sb, [self.ai] + argv, keys, self.root)
+        self.assertEqual(code, 0, out)
+        return [l for l in out.splitlines() if l.startswith("FAKE")], out
+
+    def test_tab_escolhe_o_antigravity_e_yolo_vale_nele(self):
+        runs, out = self.runs(["yolo"], ["\t", "ENTER", "q"])
+        self.assertIn("Tab   trocar o destino para Antigravity", out)
+        self.assertIn("FAKE-claude", runs[0])
+        self.assertIn("FAKE-agy", runs[1]); self.assertIn("args=--dangerously-skip-permissions", runs[1])
+
+    def test_retomar_no_antigravity_e_alias_agy(self):
+        runs, _ = self.runs(["agy"], ["R", "q"])
+        self.assertIn("FAKE-agy", runs[0]); self.assertIn("args=\n", runs[0] + "\n")
+        self.assertIn("args=--continue", runs[1])
+        r = self.sb.run(PY, self.ai, "agy", "mcp", "list", cwd=self.root)
+        self.assertEqual(r.returncode, 0)
+
+    def test_destino_padrao_e_o_usado_antes(self):
+        self.runs(["agy"], ["q"])
+        self.runs(["claude"], ["q"])
+        runs, out = self.runs(["codex"], ["ENTER", "q"])
+        self.assertIn("Enter trocar para Claude", out)
+        self.assertIn("FAKE-claude", runs[1])
+        runs, _ = self.runs(["switch"], ["q"])
+        self.assertIn("FAKE-codex", runs[0], "switch abre o usado antes do último (Claude)")
 
 
 if __name__ == "__main__":

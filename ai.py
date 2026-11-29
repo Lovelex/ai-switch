@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ai: troca entre Claude Code e Codex no mesmo projeto, mantendo modo de permissão e handoff.
+"""ai: troca entre Claude Code, Codex e Antigravity no mesmo projeto, mantendo modo e handoff.
 
 O agente roda como processo filho no terminal de verdade (sem PTY intermediário, sem
 interceptar teclado): todo comando /, atalho, flag e recurso novo das CLIs continua igual.
@@ -40,8 +40,19 @@ AGENTS = {
         "resume": lambda flags: ["resume", "--last"] + flags,
         "quit": "/quit ou Ctrl+C",
     },
+    "antigravity": {
+        "label": "Antigravity", "bin": "agy", "color": "38;5;141",
+        # O agy não tem modo "padrão" explícito: sem flag ele pede aprovação para cada ferramenta.
+        "modes": {"safe": [], "yolo": ["--dangerously-skip-permissions"]},
+        "resume": lambda flags: ["--continue"] + flags,
+        "quit": "/exit ou Ctrl+C",
+    },
 }
-OTHER = {"claude": "codex", "codex": "claude"}
+ORDER = list(AGENTS)
+ALIASES = {"agy": "antigravity"}
+INSTALL_HINT = {"claude": "curl -fsSL https://claude.ai/install.sh | bash", "codex": "npm install -g @openai/codex",
+                "antigravity": "curl -fsSL https://antigravity.google/cli/install.sh | bash"}
+AGY_PLUGIN = os.path.join(HOME, ".gemini", "config", "plugins", "ai-switch")
 
 HANDOFF_PROMPT = (
     "Vou trocar de agente agora. Atualize o HANDOFF.md da raiz do repositório com o estado atual "
@@ -106,8 +117,27 @@ def last_agent(root):
 
 def remember(root, agent, mode):
     st = load_state()
-    st.setdefault("projects", {})[root] = {"agent": agent, "mode": mode.upper(), "time": handoff.now()}
+    old = st.setdefault("projects", {}).get(root) or {}
+    prev = old.get("agent") if old.get("agent") not in (None, agent) else old.get("prev")
+    st["projects"][root] = {"agent": agent, "prev": prev, "mode": mode.upper(), "time": handoff.now()}
     save_state(st)
+
+
+def others(root, agent):
+    """Os outros agentes instalados, o usado antes deste primeiro. Sem nenhum instalado, os outros conhecidos."""
+    rest = [a for a in ORDER if a != agent]
+    prev = (load_state().get("projects", {}).get(root) or {}).get("prev")
+    if prev in rest:
+        rest.remove(prev)
+        rest.insert(0, prev)
+    installed = [a for a in rest if which(a)]
+    return installed or rest
+
+
+def switch_target(root):
+    """`ai switch`: o agente usado antes do último (o Claude, na 1ª vez)."""
+    last = last_agent(root)
+    return others(root, last)[0] if last else "claude"
 
 
 def register_session(root, agent, mode):
@@ -213,6 +243,9 @@ def update_handoff_with(agent, mode, root):
     if agent == "claude":
         perm = AGENTS["claude"]["modes"]["yolo"] if mode == "yolo" else ["--permission-mode", "acceptEdits"]
         argv = [exe, "-p", "--continue"] + perm + [HANDOFF_PROMPT]
+    elif agent == "antigravity":
+        perm = AGENTS["antigravity"]["modes"]["yolo"] if mode == "yolo" else ["--mode", "accept-edits"]
+        argv = [exe, "--continue"] + perm + ["-p", HANDOFF_PROMPT]  # no agy o -p leva o prompt como valor
     else:
         perm = ["--dangerously-bypass-approvals-and-sandbox"] if mode == "yolo" else ["--sandbox", "workspace-write"]
         argv = [exe, "exec"] + perm + ["resume", "--last", HANDOFF_PROMPT]
@@ -256,11 +289,10 @@ def session(mode, agent, extra_by_agent, resume=False):
             for marker in ("CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT"):
                 env.pop(marker, None)  # aberto de dentro de outro Claude, o filho deixaria de salvar a conversa
             code = run_child(agent_argv(agent, mode, extra_by_agent.get(agent, []), resume), env)
-            other = OTHER[agent]
             has_handoff = os.path.isfile(os.path.join(root, handoff.HANDOFF))
             if has_handoff:
                 handoff.record_switch(root, agent, agent, mode, note=f"{AGENTS[agent]['label']} saiu com código {code}")
-            choice = menu(agent, other, mode, code, has_handoff)
+            choice, other = menu(agent, others(root, agent), mode, code, has_handoff)
             if choice == "q":
                 return code
             resume = False
@@ -280,24 +312,34 @@ def session(mode, agent, extra_by_agent, resume=False):
         set_title(f"ai · {os.path.basename(root)}")
 
 
-def menu(agent, other, mode, code, has_handoff):
-    me, ot = AGENTS[agent]["label"], AGENTS[other]["label"]
+def menu(agent, targets, mode, code, has_handoff):
+    """Devolve (escolha, agente de destino). Tab troca o destino quando há mais de um."""
+    me = AGENTS[agent]["label"]
     status = c("38;5;114", "código 0") if code == 0 else c("38;5;203", f"código {code}")
     print(f"\n{c('2', '──')} {agent_tag(agent)} saiu ({status}) · {mode_tag(mode)} {c('2', '──')}")
     other_mode = "SAFE" if mode == "yolo" else "YOLO"
-    rows = [("Enter", f"trocar para {ot}"), ("c", f"{ot} retomando a última conversa dele")]
-    if has_handoff:
-        rows.append(("h", f"{me} atualiza o HANDOFF.md, depois troca para {ot}"))
-    rows += [("r", f"reabrir {me}"), ("R", f"{me} retomando esta conversa"),
-             ("m", f"reabrir {me} em {other_mode}"), ("q", "sair")]
-    for k, t in rows:
-        print(f"  {c('1', k.ljust(5))} {t}")
     keys = {"\r": "s", "\n": "s", "s": "s", "c": "c", "h": "h" if has_handoff else None, "r": "r",
             "R": "R", "m": "m", "q": "q", "\x04": "q", "\x03": "q"}
+    i = 0
     while True:
-        k = read_key()
-        if keys.get(k):
-            return keys[k]
+        ot = AGENTS[targets[i]]["label"]
+        rows = [("Enter", f"trocar para {ot}"), ("c", f"{ot} retomando a última conversa dele")]
+        if has_handoff:
+            rows.append(("h", f"{me} atualiza o HANDOFF.md, depois troca para {ot}"))
+        if len(targets) > 1:
+            rows.append(("Tab", f"trocar o destino para {AGENTS[targets[(i + 1) % len(targets)]]['label']}"))
+        rows += [("r", f"reabrir {me}"), ("R", f"{me} retomando esta conversa"),
+                 ("m", f"reabrir {me} em {other_mode}"), ("q", "sair")]
+        for k, t in rows:
+            print(f"  {c('1', k.ljust(5))} {t}")
+        while True:
+            k = read_key()
+            if k == "\t" and len(targets) > 1:
+                i = (i + 1) % len(targets)
+                print(dim(f"  destino: {AGENTS[targets[i]]['label']}"))
+                break
+            if keys.get(k):
+                return keys[k], targets[i]
 
 # ---------------------------------------------------------------- MCP
 
@@ -631,10 +673,12 @@ def cmd_doctor(_args):
     print(c("1", "ai doctor") + dim(f"  ({os.path.basename(root)})"))
 
     print(c("1", "\nCLIs"))
-    for agent in ("claude", "codex"):
+    for agent in ORDER:
         v = version(agent)
-        L(check("ok" if v else "missing", f"{AGENTS[agent]['label']}: {v or 'não encontrado no PATH'}" + (dim(f"  {which(agent)}") if v else ""),
-                None if v else ("instale: curl -fsSL https://claude.ai/install.sh | bash" if agent == "claude" else "npm install -g @openai/codex")))
+        optional = agent == "antigravity"
+        L(check("ok" if v else ("unknown" if optional else "missing"),
+                f"{AGENTS[agent]['label']}: {v or 'não encontrado no PATH' + (' (opcional)' if optional else '')}" + (dim(f"  {which(agent)}") if v else ""),
+                None if v else "instale: " + INSTALL_HINT[agent]))
     ai_link = shutil.which("ai")
     L(check("ok" if ai_link else "config", f"comando ai no PATH: {ai_link or 'não'}", None if ai_link else f"{HERE}/install.sh, e ~/.local/bin no PATH"))
     if which("codex"):
@@ -679,6 +723,33 @@ def cmd_doctor(_args):
         ok = os.path.isfile(os.path.join(HOME, ".codex", "skills", s, "SKILL.md"))
         L(check("ok" if ok else "config", f"skill /{s} (citada no CLAUDE.md global) no Codex",
                 None if ok else f"ln -s ~/.claude/skills/{s} ~/.codex/skills/{s}"))
+
+    if which("antigravity") or os.path.isdir(AGY_PLUGIN):
+        print(c("1", "\nAntigravity (plugin ai-switch)"))
+        rules = os.path.join(AGY_PLUGIN, "rules", "AGENTS.md")
+        ok = os.path.realpath(rules) == os.path.join(HOME, ".claude", "CLAUDE.md")
+        L(check("ok" if ok else "config", "regras globais: plugin → ~/.claude/CLAUDE.md" if ok else "o plugin ai-switch do Antigravity não está instalado",
+                None if ok else f"{HERE}/install.sh"))
+        try:
+            with open(os.path.join(AGY_PLUGIN, "hooks.json"), encoding="utf-8") as f:
+                n = f.read().count("handoff.py")
+        except Exception:
+            n = 0
+        L(check("ok" if n >= 3 else "config", f"hooks do Antigravity: {n}/3"))
+        for name in ("AGENTS.md", "GEMINI.md"):
+            if os.path.isfile(os.path.join(root, name)):
+                L(check("config", f"o projeto tem {name}: o Antigravity usa ele e não recebe o CLAUDE.md"))
+                break
+        else:
+            if os.path.isfile(os.path.join(root, "CLAUDE.md")):
+                L(check("ok", "CLAUDE.md do projeto chega ao Antigravity pelo hook de início"))
+        g = os.path.join(HOME, ".gemini", "GEMINI.md")
+        if os.path.isfile(g):
+            L(check("unknown", "~/.gemini/GEMINI.md existe: regras suas do Antigravity, somadas às do CLAUDE.md global"))
+        for s in skills_in_rules():
+            ok = os.path.isfile(os.path.join(AGY_PLUGIN, "skills", s, "SKILL.md"))
+            L(check("ok" if ok else "config", f"skill /{s} (citada no CLAUDE.md global) no Antigravity",
+                    None if ok else f"{HERE}/install.sh"))
 
     print(c("1", "\nHooks e handoff"))
     try:
@@ -749,13 +820,13 @@ def cmd_handoff(args):
 
 
 HELP = """\
-{title}  troca entre Claude Code e Codex no mesmo projeto
+{title}  troca entre Claude Code, Codex e Antigravity no mesmo projeto
 
   {b}ai{r}                     abre o último agente usado neste projeto (Claude na 1ª vez), modo SAFE
-  {b}ai yolo{r} [claude|codex] sessão com permissões irrestritas nos dois agentes, até você sair do ai
-  {b}ai safe{r} [claude|codex] sessão protegida (sandbox e aprovações oficiais de cada um)
-  {b}ai claude{r} / {b}ai codex{r}   sessão SAFE começando por esse agente
-  {b}ai switch{r}              sessão SAFE com o outro agente (o que não foi usado por último aqui)
+  {b}ai yolo{r} [agente]       sessão com permissões irrestritas em todos os agentes, até você sair do ai
+  {b}ai safe{r} [agente]       sessão protegida (sandbox e aprovações oficiais de cada um)
+  {b}ai claude{r} / {b}codex{r} / {b}agy{r}  sessão SAFE começando por esse agente (agy = Antigravity)
+  {b}ai switch{r}              sessão SAFE com o agente usado antes do último aqui
   {b}ai yolo switch{r}         idem, em YOLO
   {b}ai status{r}              projeto, último agente, sessões abertas, memória, MCP
   {b}ai mcp{r} [--check]       MCPs dos dois lados, com conexão; --check testa os do Codex
@@ -765,13 +836,14 @@ HELP = """\
   {b}ai help{r}                esta ajuda
 
 {h}Flags e subcomandos das CLIs{r}
-  ai claude <args>        = claude <args>, sem nada a mais (ex.: ai codex --help, ai claude mcp list)
+  ai claude <args>        = claude <args>, sem nada a mais (ex.: ai codex --help, ai agy mcp list)
   ai yolo codex <args>    sessão YOLO; <args> vão para o Codex em cada abertura (ex.: -m gpt-5.5)
 
 {h}Na sessão{r}
   O agente roda no terminal de verdade: comandos /, atalhos, skills e MCPs são os dele.
-  Ao sair do agente (/exit, /quit, Ctrl+C), o ai oferece: trocar para o outro, retomar a conversa
-  nativa do outro, pedir ao que saiu para atualizar o HANDOFF.md antes, reabrir, trocar SAFE/YOLO.
+  Ao sair do agente (/exit, /quit, Ctrl+C), o ai oferece: trocar para outro (Tab escolhe qual),
+  retomar a conversa nativa dele, pedir ao que saiu para atualizar o HANDOFF.md antes, reabrir,
+  trocar SAFE/YOLO. Só aparecem como destino os agentes instalados.
   O modo vale para a sessão inteira do ai e nunca é gravado nas configurações das ferramentas.
 """
 
@@ -785,16 +857,17 @@ def cmd_help(_args):
 def main(argv):
     if not argv:
         return session("safe", None, {})
-    cmd, rest = argv[0], argv[1:]
+    cmd, rest = ALIASES.get(argv[0], argv[0]), argv[1:]
+    if rest:
+        rest = [ALIASES.get(rest[0], rest[0])] + rest[1:]
     if cmd in ("help", "-h", "--help"):
         return cmd_help(rest)
     if cmd in AGENTS:
-        return passthrough(cmd, rest) if rest else session("safe", cmd, {})
+        return passthrough(cmd, argv[1:]) if rest else session("safe", cmd, {})
     if cmd in ("yolo", "safe"):
         mode = cmd
         if rest and rest[0] == "switch":
-            root = project_root()
-            return session(mode, OTHER[last_agent(root) or "codex"], {})
+            return session(mode, switch_target(project_root()), {})
         agent = rest[0] if rest and rest[0] in AGENTS else None
         extra = rest[1:] if agent else rest
         if extra and not agent:
@@ -802,7 +875,7 @@ def main(argv):
             return 2
         return session(mode, agent, {agent: extra} if agent else {})
     if cmd == "switch":
-        return session("safe", OTHER[last_agent(project_root()) or "codex"], {})
+        return session("safe", switch_target(project_root()), {})
     fn = {"status": cmd_status, "mcp": cmd_mcp, "doctor": cmd_doctor, "handoff": cmd_handoff}.get(cmd)
     if fn:
         return fn(rest)
