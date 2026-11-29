@@ -25,6 +25,9 @@ CODEX_CONFIG = os.path.join(CODEX_DIR, "config.toml")
 CODEX_HOOKS = os.path.join(CODEX_DIR, "hooks.json")
 CODEX_AGENTS = os.path.join(CODEX_DIR, "AGENTS.md")
 BIN = os.path.join(HOME, ".local", "bin", "ai")
+GEMINI_DIR = os.path.join(HOME, ".gemini")
+AGY_PLUGIN = os.path.join(GEMINI_DIR, "config", "plugins", "ai-switch")
+AGY_MANIFEST = {"name": "ai-switch", "repository": "https://github.com/Lovelex/ai-switch"}
 
 BEGIN, END = "<!-- ai-switch:begin -->", "<!-- ai-switch:end -->"
 OLD_HEADING = "# Continuidade entre agentes (Claude Code e Codex)"
@@ -127,6 +130,10 @@ def strip_hooks(hooks):
 
 
 def our_hooks(agent):
+    if agent == "antigravity":  # formato do Antigravity: eventos "planos", pedido do usuário no PreInvocation
+        return {"SessionStart": [{"type": "command", "command": hook_cmd("session-start", agent), "timeout": 10}],
+                "PreInvocation": [{"type": "command", "command": hook_cmd("prompt", agent), "timeout": 10}],
+                "Stop": [{"type": "command", "command": hook_cmd("stop", agent), "timeout": 15}]}
     extra = {"statusMessage": "Lendo handoff", "additionalContextLimit": 8000} if agent == "codex" else {}
     return {
         "SessionStart": {"type": "command", "command": hook_cmd("session-start", agent), "timeout": 10, **extra},
@@ -234,6 +241,75 @@ def uninstall_codex_agents():
         say("rm", "link ~/.codex/AGENTS.md")
 
 
+# ---------------------------------------------------------------- Antigravity: plugin ai-switch
+
+def skills_in_rules():
+    """Skills do Claude citadas como /nome no CLAUDE.md global (o mesmo critério do ai doctor)."""
+    names = dict.fromkeys(re.findall(r"(?<![\w~.])/([a-z0-9][a-z0-9-]+)", read(CLAUDE_MD)))
+    root = os.path.join(HOME, ".claude", "skills")
+    return [n for n in names if os.path.isfile(os.path.join(root, n, "SKILL.md"))]
+
+
+def is_our_plugin():
+    try:
+        return json.loads(read(os.path.join(AGY_PLUGIN, "plugin.json"), "{}")).get("name") == "ai-switch"
+    except json.JSONDecodeError:
+        return False
+
+
+def link(path, target, label):
+    if os.path.islink(path) and os.path.realpath(path) == os.path.realpath(target):
+        return False
+    if os.path.lexists(path):
+        if not os.path.islink(path):
+            say("warn", f"{label}: {path.replace(HOME, '~')} existe e não é link; deixei como está")
+            return False
+        if not DRY:
+            os.remove(path)
+    if not DRY:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+    return True
+
+
+def install_agy():
+    """Plugin do Antigravity: regras globais (link para o CLAUDE.md), hooks do handoff e skills citadas."""
+    if not shutil.which("agy") and not os.path.isdir(GEMINI_DIR):
+        say("skip", "Antigravity não instalado; rode o install de novo depois de instalar o agy")
+        return
+    if os.path.isdir(AGY_PLUGIN) and not is_our_plugin():
+        say("warn", f"{AGY_PLUGIN.replace(HOME, '~')} existe e não é do ai-switch; deixei como está")
+        return
+    changed = []
+    manifest = json.dumps(AGY_MANIFEST, indent=2) + "\n"
+    if read(os.path.join(AGY_PLUGIN, "plugin.json")) != manifest:
+        write(os.path.join(AGY_PLUGIN, "plugin.json"), manifest)
+        changed.append("plugin.json")
+    hooks = json.dumps({"ai-switch": our_hooks("antigravity")}, indent=2, ensure_ascii=False) + "\n"
+    if read(os.path.join(AGY_PLUGIN, "hooks.json")) != hooks:
+        write(os.path.join(AGY_PLUGIN, "hooks.json"), hooks)
+        changed.append("3 hooks")
+    if link(os.path.join(AGY_PLUGIN, "rules", "AGENTS.md"), CLAUDE_MD, "Antigravity"):
+        changed.append("regras -> ~/.claude/CLAUDE.md")
+    skills = [s for s in skills_in_rules()
+              if link(os.path.join(AGY_PLUGIN, "skills", s), os.path.join(HOME, ".claude", "skills", s), "Antigravity")]
+    if skills:
+        changed.append("skills " + ", ".join(skills))
+    if changed:
+        say("ok", f"Antigravity: plugin {AGY_PLUGIN.replace(HOME, '~')} ({'; '.join(changed)})")
+    else:
+        say("skip", "plugin ai-switch do Antigravity já instalado")
+
+
+def uninstall_agy():
+    if os.path.isdir(AGY_PLUGIN) and is_our_plugin():
+        for name in ("plugin.json", "hooks.json"):
+            backup(os.path.join(AGY_PLUGIN, name))
+        if not DRY:
+            shutil.rmtree(AGY_PLUGIN)  # links não são seguidos: o CLAUDE.md e as skills ficam
+        say("rm", f"plugin ai-switch do Antigravity ({AGY_PLUGIN.replace(HOME, '~')})")
+
+
 # ---------------------------------------------------------------- git e comando
 
 def ignore_file():
@@ -307,7 +383,7 @@ def main():
         return 1
     print(f"ai-switch {action}{' (simulação)' if DRY else ''}: {HERE.replace(HOME, '~')}")
     if action == "install":
-        for tool in ("claude", "codex"):
+        for tool in ("claude", "codex"):  # o agy é opcional: install_agy diz se pulou
             if not shutil.which(tool):
                 say("warn", f"{tool} não está no PATH; a parte dele fica pronta para quando for instalado")
         install_bin()
@@ -316,6 +392,7 @@ def main():
         install_codex_config()
         install_hooks(CLAUDE_SETTINGS, "claude", "Claude Code")
         install_hooks(CODEX_HOOKS, "codex", "Codex")
+        install_agy()
         install_ignore()
         if os.path.isdir(BACKUP):
             print(f"\nCópias do que foi alterado: {BACKUP.replace(HOME, '~')}")
@@ -327,6 +404,7 @@ def main():
         uninstall_codex_config()
         uninstall_hooks(CLAUDE_SETTINGS, "Claude Code")
         uninstall_hooks(CODEX_HOOKS, "Codex")
+        uninstall_agy()
         uninstall_ignore()
         if "--purge" in sys.argv and os.path.isdir(STATE_DIR) and not DRY:
             shutil.rmtree(STATE_DIR)

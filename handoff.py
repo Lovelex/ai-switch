@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Continuidade entre Claude Code e Codex.
+"""Continuidade entre Claude Code, Codex e Antigravity.
 
-Hooks (os dois agentes chamam o mesmo script, lendo o JSON do hook no stdin):
-  handoff.py session-start --agent claude|codex   -> imprime o contexto inicial
-  handoff.py prompt        --agent claude|codex   -> guarda o pedido do usuário
-  handoff.py stop          --agent claude|codex   -> guarda a última resposta e o git
+Hooks (os agentes chamam o mesmo script, lendo o JSON do hook no stdin; AGENTE = claude|codex|antigravity):
+  handoff.py session-start --agent AGENTE   -> imprime o contexto inicial
+  handoff.py prompt        --agent AGENTE   -> guarda o pedido do usuário
+  handoff.py stop          --agent AGENTE   -> guarda a última resposta e o git
 
 Manual:
   handoff.py enable   (na raiz do repositório) -> cria HANDOFF.md e liga a integração
@@ -30,10 +30,12 @@ PROMPT_CHARS = 500
 REPLY_CHARS = 700
 HANDOFF_LINES = 80
 CODEX_DOC_LIMIT_DEFAULT = 32 * 1024
+AGY_RULE_LIMIT = 24_000  # o Antigravity corta cada arquivo de regra nesse tamanho
+AGENT_NAMES = ("claude", "codex", "antigravity")
 
 TEMPLATE = """# Handoff: {name}
 
-> Estado atual do trabalho para o próximo agente (Claude Code ou Codex).
+> Estado atual do trabalho para o próximo agente (Claude Code, Codex ou Antigravity).
 > Reescrever, não acumular: até ~60 linhas. Nada de senhas, chaves ou tokens.
 > Atualizado: {date} por {agent}
 
@@ -183,7 +185,7 @@ def render_auto(root, state):
 
 
 def last_reply_from_transcript(path):
-    """Claude Code: última mensagem de texto do assistente no transcript JSONL."""
+    """Última mensagem de texto do agente no transcript JSONL (Claude Code ou Antigravity)."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -193,6 +195,10 @@ def last_reply_from_transcript(path):
             try:
                 entry = json.loads(line)
             except Exception:
+                continue
+            if entry.get("source") == "MODEL":  # Antigravity: um passo por linha, texto em content
+                if isinstance(entry.get("content"), str) and entry["content"].strip():
+                    return entry["content"]
                 continue
             if entry.get("type") != "assistant":
                 continue
@@ -259,8 +265,8 @@ def cmd_session_start(data, agent):
     cwd = data.get("cwd") or os.getcwd()
     root = repo_root(cwd)
     out = []
-    if agent == "codex" and root:
-        # A memória durável do projeto é a do Claude Code; o Codex não a carrega sozinho.
+    if agent in ("codex", "antigravity") and root:
+        # A memória durável do projeto é a do Claude Code; os outros não a carregam sozinhos.
         mem = os.path.join(claude_memory_dir(root), "MEMORY.md")
         if os.path.isfile(mem):
             with open(mem, encoding="utf-8") as f:
@@ -268,6 +274,9 @@ def cmd_session_start(data, agent):
             if index:
                 out += [f"[Memória do projeto] Índice de {mem} (cada linha aponta um arquivo na mesma pasta; leia o arquivo quando for relevante):",
                         index, ""]
+    if agent == "antigravity" and root:
+        out += project_rules_for_agy(root)
+    if agent == "codex" and root:
         limit = codex_doc_limit()
         for name in ("AGENTS.override.md", "AGENTS.md", "CLAUDE.md"):
             p = os.path.join(root, name)
@@ -297,10 +306,42 @@ def cmd_session_start(data, agent):
             if state.get("reply"):
                 r = state["reply"]
                 out.append(f"Última resposta ({r['agent']}): {clip(r['text'], 300)}")
-    if out:
+    if out and agent == "antigravity":
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(out)}}]}, ensure_ascii=False))
+    elif out:
         # JSON explícito: o Codex tenta ler como JSON uma saída que começa com "[" e falha.
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                  "additionalContext": "\n".join(out)}}, ensure_ascii=False))
+
+
+def project_rules_for_agy(root):
+    """O Antigravity lê AGENTS.md/GEMINI.md, não o CLAUDE.md do projeto: entrega ele pelo hook."""
+    if any(os.path.isfile(os.path.join(root, n)) for n in ("AGENTS.md", "GEMINI.md")):
+        return []
+    p = os.path.join(root, "CLAUDE.md")
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+    out = [f"[Instruções do projeto] {p} (o CLAUDE.md vale para todos os agentes deste projeto; siga como regras do workspace):"]
+    if len(text.encode()) > AGY_RULE_LIMIT:
+        text = text.encode()[:AGY_RULE_LIMIT].decode(errors="ignore").rsplit("\n", 1)[0]
+        out.append(f"[Aviso] cortado em {AGY_RULE_LIMIT} bytes; leia o arquivo direto para o resto.")
+    return out + [text.rstrip(), ""]
+
+
+def normalize(data, agent):
+    """Os hooks do Antigravity usam camelCase e mandam o pedido em todo passo, não só no do usuário."""
+    if agent != "antigravity":
+        return data
+    d = dict(data)
+    d.setdefault("session_id", data.get("conversationId"))
+    d.setdefault("transcript_path", data.get("transcriptPath"))
+    if not d.get("cwd") and data.get("workspacePaths"):
+        d["cwd"] = data["workspacePaths"][0]
+    # PreInvocation roda antes de cada chamada ao modelo; só a 1ª (invocationNum 0) é o pedido novo.
+    d["prompt"] = data.get("lastUserInput") if not data.get("invocationNum") else None
+    return d
 
 
 def cmd_enable(_data, agent):
@@ -333,9 +374,14 @@ def cmd_status(_data, agent):
     import io, contextlib
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        cmd_session_start({"cwd": os.getcwd()}, agent if agent in ("claude", "codex") else "codex")
+        cmd_session_start({"cwd": os.getcwd()}, agent if agent in AGENT_NAMES else "codex")
     raw = buf.getvalue().strip()
-    print(json.loads(raw)["hookSpecificOutput"]["additionalContext"] if raw else "(nada para mostrar: sem HANDOFF.md nem memória)")
+    if not raw:
+        print("(nada para mostrar: sem HANDOFF.md nem memória)")
+        return
+    out = json.loads(raw)
+    print(out["injectSteps"][0]["systemMessage"]["systemMessage"] if "injectSteps" in out
+          else out["hookSpecificOutput"]["additionalContext"])
 
 
 def main():
@@ -355,12 +401,22 @@ def main():
     fn = {"session-start": cmd_session_start, "prompt": cmd_prompt, "stop": cmd_stop,
           "enable": cmd_enable, "status": cmd_status}.get(cmd)
     if fn:
-        fn(data, agent or "?")
+        fn(normalize(data, agent), agent or "?")
 
 
 if __name__ == "__main__":
+    import io
+    real, buf = sys.stdout, io.StringIO()
+    sys.stdout = buf
     try:
         main()
     except Exception:
         pass
+    sys.stdout = real
+    text = buf.getvalue()
+    argv = sys.argv[1:]
+    agy = argv[:1] in (["session-start"], ["prompt"], ["stop"]) and argv[-2:] == ["--agent", "antigravity"]
+    if agy and not text.strip():
+        text = "{}\n"  # o Antigravity espera um objeto JSON na saída de todo hook
+    sys.stdout.write(text)
     sys.exit(0)
